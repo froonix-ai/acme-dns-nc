@@ -15,13 +15,15 @@
 set_error_handler('error_handler');
 error_reporting(-1);
 
-if(version_compare(PHP_VERSION, '5.5.0', '<'))
+// Note: PHP 8.2 or newer will be required as soon as the legacy API
+// is removed from this script (expected in 2027/2028).
+if(version_compare(PHP_VERSION, '5.6.0', '<'))
 {
-	throw new Exception('PHP 5.5.0 or newer is required');
+	throw new Exception('PHP 5.6.0 or newer is required');
 }
-else if(!extension_loaded('soap') || !extension_loaded('json'))
+else if(!extension_loaded('json'))
 {
-	throw new Exception('Required modules not found: SOAP and JSON');
+	throw new Exception('Required module not found: JSON');
 }
 else if(PHP_SAPI !== 'cli')
 {
@@ -78,10 +80,17 @@ if($mode === null || ($mode === 'add' && ($hostname === null || $recordvalue ===
 	print("Without a txtvalue, the corresponding record will be deleted! TTL not supported.\n\n");
 	print("There are --add/--del arguments too. They are only supported as first argument!\n");
 	print("Calling --del without a txtvalue removes all records for the challenge hostname.\n\n");
-	print("It's required to place a file called .nc-ccp.ini in your home directory. Example configuration below:\n\n");
-	print("  username   = \"your customer ID\"\n  password   = \"your API password\"\n  token      = \"your API key\"\n  persistent = <true|false>\n\n");
-	print("Required:    PHP 5.5 or newer and SOAP/JSON modules.\n");
+	print("It's required to place at least one configuration file in your home directory.\n\n");
+	print("CloudDNS (.nc-clouddns.ini):\n\n");
+	print("  apikey     = \"your API key\"\n\n");
+	print("Legacy DNS (.nc-ccp.ini):\n\n");
+	print("  username   = \"your customer ID\"\n  password   = \"your API password\"\n  token      = \"your legacy API key\"\n  persistent = <true|false>\n\n");
+	print("Required:    PHP 5.6 or newer and the JSON module.\n");
+	print("CloudDNS:    cURL module.\n");
+	print("Legacy DNS:  SOAP module.\n");
 	print("Recommended: PHP INTL extension for IDN (Punycode) support.\n");
+	print("Note:        PHP 8.2 or newer will be required after removal of the\n");
+	print("             legacy DNS API (expected in 2027/2028).\n");
 	print("BT & Wiki:   https://github.com/froonix/acme-dns-nc\n\n");
 	print("Usage examples:\n\n");
 	print("  # Add TXT record _acme-challenge.example.org with content \"123\"\n");
@@ -111,22 +120,57 @@ if($mode !== 'cleanup')
 # TODO: Read path from ENV var?
 # ...
 
-$ini = parse_ini_file($_SERVER['HOME'] . '/.nc-ccp.ini');
-$ini['persistent'] = (isset($ini['persistent']) && in_array(strtolower($ini['persistent']), ['1', 'true', 'on'], true));
+$ini = null;
+if(is_file($_SERVER['HOME'] . '/.nc-ccp.ini'))
+{
+	$ini = parse_ini_file($_SERVER['HOME'] . '/.nc-ccp.ini');
+	$ini['persistent'] = (isset($ini['persistent']) && in_array(strtolower($ini['persistent']), ['1', 'true', 'on'], true));
+}
+
+$cloudini = null;
+if(is_file($_SERVER['HOME'] . '/.nc-clouddns.ini'))
+{
+	$cloudini = parse_ini_file($_SERVER['HOME'] . '/.nc-clouddns.ini');
+}
+
+if($ini === null && $cloudini === null)
+{
+	throw new Exception('Neither .nc-clouddns.ini nor .nc-ccp.ini found in your home directory');
+}
 
 // DON'T MOVE THIS PART INTO THE CLASS!
 openlog(strtoupper(basename(__file__)), LOG_PID, LOG_USER);
 
-$ncccp = new NCCCP();
-$ncccp->setAuthData($ini['username'], $ini['password'], $ini['token']);
-$ncccp->setSessionStorage($ini['persistent']);
-$ncccp->login();
+$clouddns = null;
+if($cloudini !== null)
+{
+	$clouddns = new NCCloudDNS(isset($cloudini['apikey']) ? $cloudini['apikey'] : '');
+}
+
+// The legacy API is initialized on demand only.
+$ncccp = null;
 
 if($mode === 'cleanup')
 {
 	$deleted = 0;
 	foreach($domains as $domain)
 	{
+		if($clouddns !== null)
+		{
+			$zone = $clouddns->getDomain($domain);
+
+			if($zone !== null && $zone->isDnsManaged)
+			{
+				$deleted += $clouddns->cleanupChallenges($zone->id, $domain);
+				continue;
+			}
+		}
+
+		if($ncccp === null)
+		{
+			$ncccp = legacy_login($ini, $domain);
+		}
+
 		$records = $ncccp->getRecord($domain, null, 'TXT');
 
 		if($c = count($records))
@@ -155,47 +199,68 @@ if($mode === 'cleanup')
 }
 else
 {
-	// Split domain name to subdomains.
-	$hostparts = explode('.', $hostname);
-	$fulldomain = array_pop($hostparts);
-	$recordname = null;
+	$zone = ($clouddns !== null) ? $clouddns->findDomain($hostname) : null;
 
-	while(($nextpart = array_pop($hostparts)) !== null)
+	if($zone !== null && $zone->isDnsManaged)
 	{
-		$fulldomain = sprintf('%s.%s', $nextpart, $fulldomain);
-		if(($domain = $ncccp->getZone($fulldomain, true)) !== false)
+		if($mode === 'add')
 		{
-			// We found the domain! Prepend challenge name.
-			array_unshift($hostparts, '_acme-challenge');
-			$recordname = implode('.', $hostparts);
-			break;
+			$clouddns->addChallenge($zone->id, $zone->recordname, $recordvalue);
 		}
-	}
-
-	if($recordname === null)
-	{
-		throw new Exception(sprintf('Domain %s does not exist in this account', $hostname));
-	}
-
-	if($mode === 'add')
-	{
-		// We don't care if the record already exists. This is required for ACMEv2!
-		$ncccp->updateRecords($fulldomain, [(object) ['hostname' => $recordname, 'destination' => $recordvalue, 'type' => 'TXT']]);
+		else
+		{
+			$clouddns->deleteChallenge($zone->id, $zone->recordname, $recordvalue);
+		}
 	}
 	else
 	{
-		// Fetch all existing records with our desired conditions.
-		$records = $ncccp->getRecord($fulldomain, $recordname, 'TXT', $recordvalue);
-
-		if($c = count($records))
+		if($ncccp === null)
 		{
-			for($i = 0; $i < $c; $i++)
-			{
-				$records[$i]->deleterecord = true;
-			}
+			$ncccp = legacy_login($ini, $hostname);
+		}
 
-			// One or multiple records found. We can delete all of them.
-			$ncccp->updateRecords($fulldomain, $records);
+		// Split domain name to subdomains.
+		$hostparts = explode('.', $hostname);
+		$fulldomain = array_pop($hostparts);
+		$recordname = null;
+
+		while(($nextpart = array_pop($hostparts)) !== null)
+		{
+			$fulldomain = sprintf('%s.%s', $nextpart, $fulldomain);
+			if(($domain = $ncccp->getZone($fulldomain, true)) !== false)
+			{
+				// We found the domain! Prepend challenge name.
+				array_unshift($hostparts, '_acme-challenge');
+				$recordname = implode('.', $hostparts);
+				break;
+			}
+		}
+
+		if($recordname === null)
+		{
+			throw new Exception(sprintf('Domain %s does not exist in this account', $hostname));
+		}
+
+		if($mode === 'add')
+		{
+			// We don't care if the record already exists. This is required for ACMEv2!
+			$ncccp->updateRecords($fulldomain, [(object) ['hostname' => $recordname, 'destination' => $recordvalue, 'type' => 'TXT']]);
+		}
+		else
+		{
+			// Fetch all existing records with our desired conditions.
+			$records = $ncccp->getRecord($fulldomain, $recordname, 'TXT', $recordvalue);
+
+			if($c = count($records))
+			{
+				for($i = 0; $i < $c; $i++)
+				{
+					$records[$i]->deleterecord = true;
+				}
+
+				// One or multiple records found. We can delete all of them.
+				$ncccp->updateRecords($fulldomain, $records);
+			}
 		}
 	}
 }
@@ -226,6 +291,26 @@ function idn_to_ascii_wrapper($domain)
 	return idn_to_ascii($domain);
 }
 
+// Open a session at the legacy API. Only required for domains without CloudDNS.
+function legacy_login($ini, $domain)
+{
+	if($ini === null)
+	{
+		throw new Exception(sprintf('Domain %s is not available in CloudDNS and there is no .nc-ccp.ini for the legacy API', $domain));
+	}
+	else if(!extension_loaded('soap'))
+	{
+		throw new Exception('Required module for the legacy API not found: SOAP');
+	}
+
+	$ncccp = new NCCCP();
+	$ncccp->setAuthData($ini['username'], $ini['password'], $ini['token']);
+	$ncccp->setSessionStorage($ini['persistent']);
+	$ncccp->login();
+
+	return $ncccp;
+}
+
 // Convert PHP errors to exceptions. This is very usefull!
 function error_handler($severity, $message, $file, $line)
 {
@@ -237,7 +322,374 @@ function error_handler($severity, $message, $file, $line)
 	throw new ErrorException($message, 0, $severity, $file, $line);
 }
 
-// Minimal API implementation for netcup CCP
+// API error reported by the netcup REST API
+class NCCloudDNSException extends RuntimeException
+{
+	private $errorCodes;
+
+	public function __construct($message, array $errorCodes = [], $status = 0)
+	{
+		parent::__construct($message, $status);
+
+		$this->errorCodes = $errorCodes;
+	}
+
+	public function hasErrorCode($code)
+	{
+		return in_array($code, $this->errorCodes, true);
+	}
+}
+
+// Minimal API implementation for netcup CloudDNS (REST API)
+// Written with the help of AI (Claude by Anthropic).
+class NCCloudDNS
+{
+	const ENDPOINT = 'https://api.netcup.com/v1';
+	const TTL      = 60;
+
+	private $apikey;
+	private $curl;
+
+	public function __construct($apikey)
+	{
+		$apikey = trim((string) $apikey);
+
+		if(!preg_match('/^[\x21-\x7E]+$/', $apikey))
+		{
+			throw new InvalidArgumentException('Missing or invalid "apikey" in .nc-clouddns.ini');
+		}
+		else if(!extension_loaded('curl'))
+		{
+			throw new RuntimeException('Required module for CloudDNS not found: cURL');
+		}
+
+		$this->apikey = $apikey;
+	}
+
+	// Returns the domain object of exactly this name or null if it is unknown.
+	public function getDomain($domain)
+	{
+		try
+		{
+			$response = $this->request('GET', 'domain?fqdn=' . rawurlencode($this->encodeName($domain)));
+		}
+		catch(NCCloudDNSException $e)
+		{
+			// The API rejects subdomains with a validation error.
+			if($e->hasErrorCode('resourceDoesNotExist') || $e->hasErrorCode('validationError'))
+			{
+				return null;
+			}
+
+			throw $e;
+		}
+
+		if(empty($response->result))
+		{
+			return null;
+		}
+
+		$result = $response->result[0];
+
+		if(!isset($result->id, $result->isDnsManaged) || !is_bool($result->isDnsManaged))
+		{
+			throw new NCCloudDNSException('Unexpected domain object in API response');
+		}
+
+		return $result;
+	}
+
+	// Find the domain a hostname belongs to (longest match first) and
+	// set the name of the challenge record relative to this domain.
+	public function findDomain($hostname)
+	{
+		$labels = explode('.', rtrim($hostname, '.'));
+		$count  = count($labels);
+
+		for($i = 0; $i < $count - 1; $i++)
+		{
+			// Labels with a leading underscore are rejected by the API.
+			if(substr($labels[$i], 0, 1) === '_')
+			{
+				continue;
+			}
+
+			if(($domain = $this->getDomain(implode('.', array_slice($labels, $i)))) !== null)
+			{
+				$domain->recordname = '_acme-challenge';
+
+				if($i > 0)
+				{
+					$domain->recordname .= '.' . $this->encodeName(implode('.', array_slice($labels, 0, $i)));
+				}
+
+				return $domain;
+			}
+		}
+
+		return null;
+	}
+
+	public function addChallenge($id, $name, $value)
+	{
+		// Creating an existing record again is an error, so check this first.
+		if(count($this->findChallenges($id, $name, $value)))
+		{
+			return;
+		}
+
+		$this->changeRecords($id,
+		[
+			[
+				'name'  => $name,
+				'type'  => 'TXT',
+				'rdata' => sprintf('"%s"', addcslashes($value, '"\\')),
+				'ttl'   => self::TTL,
+			],
+		], []);
+	}
+
+	// Without a value all TXT records of this name will be deleted.
+	public function deleteChallenge($id, $name, $value = null)
+	{
+		if(count($records = $this->findChallenges($id, $name, $value)))
+		{
+			$this->changeRecords($id, [], $records);
+		}
+	}
+
+	// Delete all challenge records of a domain, including subdomains.
+	public function cleanupChallenges($id, $domain)
+	{
+		$delete = [];
+
+		foreach($this->getRecords($id) as $record)
+		{
+			if($record->type === 'TXT' && !$record->immutable && preg_match('/^_acme-challenge(\..+|$)/i', $record->name))
+			{
+				printf("Deleting TXT record for %s.%s: %s\n", $record->name, $domain, $this->decodeText($record->rdata));
+				$delete[] = $this->toRecordInput($record);
+			}
+		}
+
+		if(count($delete))
+		{
+			$this->changeRecords($id, [], $delete);
+		}
+
+		return count($delete);
+	}
+
+	private function findChallenges($id, $name, $value = null)
+	{
+		$result = [];
+
+		foreach($this->getRecords($id) as $record)
+		{
+			if
+			(
+				$record->type === 'TXT' && !$record->immutable
+				&& strtolower($record->name) === strtolower($name)
+				&& ($value === null || $this->decodeText($record->rdata) === $value)
+			)
+			{
+				$result[] = $this->toRecordInput($record);
+			}
+		}
+
+		return $result;
+	}
+
+	// Records for deletion have to be sent back as they have been received.
+	private function toRecordInput($record)
+	{
+		return [
+			'name'  => $record->name,
+			'type'  => $record->type,
+			'rdata' => $record->rdata,
+			'ttl'   => (isset($record->ttl) ? $record->ttl : self::TTL),
+		];
+	}
+
+	// Convert TXT record data in zone file format to plain text.
+	private function decodeText($rdata)
+	{
+		if(!preg_match_all('/"((?:[^"\\\\]|\\\\.)*)"/s', $rdata, $matches))
+		{
+			return $rdata;
+		}
+
+		return preg_replace('/\\\\(.)/s', '$1', implode('', $matches[1]));
+	}
+
+	// Records of the currently active zone revision.
+	private function getRecords($id)
+	{
+		$revision = $this->getActiveRevision($id);
+		$records  = [];
+		$page     = 1;
+
+		do
+		{
+			$response = $this->request('GET', sprintf('domain/%d/dns/revision/%s/record?page=%d', $id, rawurlencode($revision), $page));
+			$records  = array_merge($records, (array) $response->result);
+		}
+		while($this->hasNextPage($response, $page++));
+
+		return $records;
+	}
+
+	private function getActiveRevision($id)
+	{
+		$page = 1;
+
+		do
+		{
+			$response = $this->request('GET', sprintf('domain/%d/dns/revision?page=%d', $id, $page));
+
+			foreach((array) $response->result as $revision)
+			{
+				if($revision->state === 'active')
+				{
+					return $revision->identifier;
+				}
+			}
+		}
+		while($this->hasNextPage($response, $page++));
+
+		throw new NCCloudDNSException('No active zone revision found');
+	}
+
+	private function hasNextPage($response, $page)
+	{
+		if(!isset($response->meta->pagination->lastPage) || $page >= $response->meta->pagination->lastPage)
+		{
+			return false;
+		}
+		else if($response->meta->pagination->page !== $page)
+		{
+			// Never continue with incomplete or duplicated data.
+			throw new NCCloudDNSException('Unexpected pagination in API response');
+		}
+
+		return true;
+	}
+
+	// Create and delete records in one atomic operation.
+	private function changeRecords($id, array $create, array $delete)
+	{
+		$body = ['autoCommit' => true, 'strict' => true];
+
+		if(count($create))
+		{
+			$body['create'] = $create;
+		}
+
+		if(count($delete))
+		{
+			$body['delete'] = $delete;
+		}
+
+		$this->request('POST', sprintf('domain/%d/changeset', $id), $body);
+	}
+
+	// Convert IDN labels to Punycode.
+	private function encodeName($name)
+	{
+		$labels = explode('.', $name);
+
+		foreach($labels as &$label)
+		{
+			if(preg_match('/[^\x00-\x7F]/', $label))
+			{
+				$label = idn_to_ascii_wrapper($label);
+			}
+		}
+
+		return implode('.', $labels);
+	}
+
+	private function request($method, $path, $body = null)
+	{
+		$header =
+		[
+			'Authorization: Bearer ' . $this->apikey,
+			'Accept: application/json',
+		];
+
+		$content = '';
+		if($body !== null)
+		{
+			if(($content = json_encode($body)) === false)
+			{
+				throw new InvalidArgumentException('Could not encode request body (invalid UTF-8?)');
+			}
+
+			$header[] = 'Content-Type: application/json';
+		}
+
+		// Same as for the legacy API: Log all actions, but without credentials.
+		syslog(LOG_INFO, rtrim(sprintf('%s %s: %s', $method, $path, $content), ': '));
+
+		// Reuse the handle to keep the connection open between requests.
+		if($this->curl === null)
+		{
+			$this->curl = curl_init();
+		}
+		else
+		{
+			curl_reset($this->curl);
+		}
+
+		curl_setopt_array($this->curl,
+		[
+			CURLOPT_URL            => self::ENDPOINT . '/' . $path,
+			CURLOPT_CUSTOMREQUEST  => $method,
+			CURLOPT_HTTPHEADER     => $header,
+			CURLOPT_USERAGENT      => 'acme-dns-nc',
+			CURLOPT_RETURNTRANSFER => true,
+			CURLOPT_FOLLOWLOCATION => false, // Never forward the API key.
+			CURLOPT_SSL_VERIFYPEER => true,
+			CURLOPT_SSL_VERIFYHOST => 2,
+			CURLOPT_CONNECTTIMEOUT => 10,
+			CURLOPT_TIMEOUT        => 30,
+		]);
+
+		if($body !== null)
+		{
+			curl_setopt($this->curl, CURLOPT_POSTFIELDS, $content);
+		}
+
+		if(($raw = curl_exec($this->curl)) === false)
+		{
+			throw new NCCloudDNSException(sprintf('%s %s failed: %s', $method, $path, curl_error($this->curl)));
+		}
+
+		$status = (int) curl_getinfo($this->curl, CURLINFO_HTTP_CODE);
+
+		$response = json_decode((string) $raw);
+
+		if($status >= 200 && $status < 300 && isset($response->success) && $response->success === true)
+		{
+			return $response;
+		}
+
+		$codes    = [];
+		$messages = [];
+		if(isset($response->errors) && is_array($response->errors))
+		{
+			foreach($response->errors as $error)
+			{
+				$codes[]    = (isset($error->code) ? $error->code : 'unknown');
+				$messages[] = sprintf('%s: %s', end($codes), (isset($error->message) ? $error->message : ''));
+			}
+		}
+
+		throw new NCCloudDNSException(sprintf('%s %s failed with HTTP %d%s', $method, $path, $status, (count($messages) ? ' - ' . implode('; ', $messages) : '')), $codes, $status);
+	}
+}
+
+// Minimal API implementation for netcup CCP (legacy DNS)
 // by Christian Schrötter <cs@fnx.li>
 class NCCCP extends SoapClient
 {
